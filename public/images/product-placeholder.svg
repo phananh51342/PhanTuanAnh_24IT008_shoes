@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 520" role="img" aria-label="Chưa có ảnh sản phẩm">
+  <rect width="700" height="520" fill="#eef1f4"/>
+  <g fill="none" stroke="#9ca8b5" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M145 300c20-7 39-25 53-61l19-46 49 19 36 45c14 17 31 26 53 31l103 20c39 8 73 27 94 54H144c-15 0-24-11-24-25 0-17 9-29 25-37z"/>
+    <path d="M121 340h435m-278-103-23 20m42-2-22 20m42-3-20 17"/>
+  </g>
+  <text x="350" y="435" text-anchor="middle" font-family="Arial,sans-serif" font-size="24" fill="#657383">Chưa có ảnh sản phẩm</text>
+</svg>

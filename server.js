@@ -8,8 +8,26 @@ const mysql = require("mysql2/promise");
 
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
+// Keep product buttons as placeholders until the recipient's tracking URL is known.
+function normalizeProductLinks(html, { generated = false } = {}) {
+  let hasProductLink = false;
+  let result = String(html || "").replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (anchor, attrs, body) => {
+    const label = body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+    const isProduct = generated || /xem\s+(?:sản\s+phẩm|chi\s+tiết)|mua\s+ngay/i.test(label) || attrs.includes("{{product_url}}");
+    if (!isProduct) return anchor;
+    hasProductLink = true;
+    const cleanAttrs = attrs.replace(/\s+href\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+    return `<a${cleanAttrs} href="{{product_url}}">${body}</a>`;
+  });
+  if (generated && !hasProductLink) {
+    const button = '<p style="text-align:center"><a href="{{product_url}}" style="display:inline-block;background:#2563eb;color:#fff;padding:14px 24px;border-radius:10px">Xem sản phẩm ngay</a></p>';
+    result = /<\/body\s*>/i.test(result) ? result.replace(/<\/body\s*>/i, `${button}</body>`) : result + button;
+  }
+  return result;
+}
 
 const app = express();
+if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
 
 app.use((req, res, next) => {
   console.log("Nhận yêu cầu:", req.method, req.url);
@@ -24,7 +42,7 @@ app.use(
     cookie: {
       httpOnly: true,
       sameSite: "lax",
-      secure: false,
+      secure: process.env.COOKIE_SECURE === "1",
       maxAge: 1000 * 60 * 60 * 8
     }
   })
@@ -36,6 +54,7 @@ const pool = mysql.createPool({
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME,
+  ...(process.env.DB_SSL === "1" ? { ssl: { rejectUnauthorized: true } } : {}),
   waitForConnections: true,
   connectionLimit: 5
 });
@@ -131,6 +150,19 @@ const adminPages = new Set([
   "/customers.html"
 ]);
 
+// Protect customer data and administrative APIs when the site is public.
+app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/")) return next();
+  if (req.path === "/api/auth/login" && req.method === "POST") return next();
+  if (req.path === "/api/products" && req.method === "GET") return next();
+  if (req.session.admin) return next();
+  const key = process.env.N8N_API_KEY;
+  const provided = req.get("x-api-key");
+  if (key && provided && Buffer.byteLength(key) === Buffer.byteLength(provided) &&
+      crypto.timingSafeEqual(Buffer.from(key), Buffer.from(provided))) return next();
+  return res.status(401).json({ error: "Vui lòng đăng nhập Admin." });
+});
+
 
 app.use((req, res, next) => {
 
@@ -150,7 +182,7 @@ app.get("/api/customers", async (req, res) => {
   try {
     const [rows] = await pool.execute(
       `SELECT id, full_name, email, interest_group, subscribed
-       FROM customers ORDER BY id DESC`
+       FROM customers WHERE deleted_at IS NULL ORDER BY id DESC`
     );
     res.json(rows);
   } catch (error) {
@@ -188,6 +220,18 @@ app.post("/api/customers", async (req, res) => {
 
   try {
     const receiveAds = Boolean(subscribed);
+
+    // Reuse a deleted record when the same customer is added again.
+    const [restored] = await pool.execute(`
+      UPDATE customers
+      SET full_name = ?, interest_group = ?, subscribed = ?,
+          consent_at = ?, deleted_at = NULL
+      WHERE email = ? AND deleted_at IS NOT NULL
+    `, [full_name.trim(), interest_group, receiveAds, receiveAds ? new Date() : null,
+      email.trim().toLowerCase()]);
+    if (restored.affectedRows) {
+      return res.status(200).json({ message: "Đã khôi phục khách hàng." });
+    }
 
     const [result] = await pool.execute(`
       INSERT INTO customers
@@ -273,7 +317,7 @@ app.patch("/api/customers/:id", async (req, res) => {
           WHEN ? = FALSE THEN NULL
           ELSE consent_at
         END
-      WHERE id = ?
+      WHERE id = ? AND deleted_at IS NULL
     `, [
       full_name.trim(),
       email.trim().toLowerCase(),
@@ -304,6 +348,25 @@ app.patch("/api/customers/:id", async (req, res) => {
     res.status(500).json({
       error: "Không sửa được khách hàng."
     });
+  }
+});
+
+// Hide deleted customers and stop advertising while retaining campaign history.
+app.delete("/api/customers/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return res.status(400).json({ error: "Mã khách hàng không hợp lệ." });
+  }
+  try {
+    const [result] = await pool.execute(`
+      UPDATE customers SET deleted_at = NOW(), subscribed = FALSE, consent_at = NULL
+      WHERE id = ? AND deleted_at IS NULL
+    `, [id]);
+    if (!result.affectedRows) return res.status(404).json({ error: "Không tìm thấy khách hàng." });
+    return res.json({ message: "Đã xóa khách hàng khỏi danh sách." });
+  } catch (error) {
+    console.error("Lỗi xóa khách hàng:", error.message);
+    return res.status(500).json({ error: "Không xóa được khách hàng." });
   }
 });
 // Lấy danh sách sản phẩm
@@ -1260,8 +1323,21 @@ function escapeEmailHtml(value) {
     "'": "&#39;"
   }[char]));
 }
-function getPublicBaseUrl() {
-  const configured = String(process.env.PUBLIC_BASE_URL || "").trim();
+async function getPublicBaseUrl() {
+  if (process.env.CLOUDFLARED_METRICS_URL) {
+    try {
+      const response = await fetch(new URL("/quicktunnel", process.env.CLOUDFLARED_METRICS_URL), {
+        signal: AbortSignal.timeout(1000)
+      });
+      const { hostname } = await response.json();
+      if (response.ok && /^[a-z0-9-]+\.trycloudflare\.com$/i.test(hostname || "")) {
+        return `https://${hostname}`;
+      }
+    } catch (error) {
+      console.warn("Không đọc được URL Cloudflare hiện tại:", error.message);
+    }
+  }
+  const configured = String(process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || "").trim();
 
   if (configured) {
     return configured.replace(/\/+$/, "");
@@ -1584,7 +1660,7 @@ app.post("/api/worker/next", requireN8nKey, async (req, res) => {
 
     await connection.commit();
 
-    const baseUrl = getPublicBaseUrl();
+    const baseUrl = await getPublicBaseUrl();
 
 const clickUrl =
   `${baseUrl}/t/c/${job.tracking_token}`;
@@ -1595,7 +1671,7 @@ const openUrl =
 const unsubscribeUrl =
   `${baseUrl}/unsubscribe/${job.tracking_token}`;
 
-let html = job.html_content
+let html = normalizeProductLinks(job.html_content)
   .replaceAll(
     "{{name}}",
     escapeEmailHtml(job.full_name)
@@ -1787,7 +1863,7 @@ app.get("/t/c/:token", async (req, res) => {
     `, [recipient.id]);
 
    const destination =
-  `${getPublicBaseUrl()}/shop.html`;
+  `${await getPublicBaseUrl()}/shop.html`;
 
 res.redirect(302, destination);
   } catch (error) {
@@ -1905,6 +1981,8 @@ app.get("/api/campaigns/:id/recipients", async (req, res) => {
 // ==========================
 app.post("/api/ai/generate-email", async (req, res) => {
   try {
+    const ollamaBaseUrl = (process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const ollamaModel = process.env.OLLAMA_MODEL || "qwen2.5:7b";
     const {
       productName,
       promotion,
@@ -2006,14 +2084,15 @@ QUAN TRỌNG:
 `;
 
     const response = await fetch(
-      "http://127.0.0.1:11434/api/generate",
+      `${ollamaBaseUrl}/api/generate`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(300000),
         headers: {
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          model: "qwen2.5:7b",
+          model: ollamaModel,
           prompt,
           stream: false,
           format: "json"
@@ -2022,7 +2101,7 @@ QUAN TRỌNG:
     );
 
     if (!response.ok) {
-      throw new Error("Không kết nối được Ollama.");
+      throw new Error(`Ollama không tạo được email (HTTP ${response.status}).`);
     }
 
     const ollamaData = await response.json();
@@ -2032,9 +2111,14 @@ QUAN TRỌNG:
       throw new Error("AI trả về nội dung không hợp lệ.");
     }
 
+    const shopUrl = `${await getPublicBaseUrl()}/shop.html`;
+    const normalizedHtml = normalizeProductLinks(result.html, { generated: true })
+      .replace(/https?:\/\/[a-z0-9-]+\.trycloudflare\.com(?:\/[\w./?=&%#-]*)?/gi, "{{product_url}}");
+
     return res.json({
       subject: result.subject,
-      html: result.html
+      html: normalizedHtml,
+      shop_url: shopUrl
     });
 
   } catch (error) {
@@ -2051,7 +2135,7 @@ QUAN TRỌNG:
 app.post("/api/campaigns/:id/schedule", async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const { scheduled_at } = req.body;
+    const { scheduled_at } = req.body || {};
 
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(400).json({
@@ -2059,9 +2143,9 @@ app.post("/api/campaigns/:id/schedule", async (req, res) => {
       });
     }
 
-    if (!scheduled_at) {
+    if (typeof scheduled_at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(scheduled_at)) {
       return res.status(400).json({
-        message: "Vui lòng chọn ngày giờ gửi."
+        error: "Vui lòng chọn ngày giờ gửi hợp lệ."
       });
     }
 
@@ -2088,15 +2172,11 @@ app.post("/api/campaigns/:id/schedule", async (req, res) => {
 
     const campaign = campaigns[0];
 
-    if (
-  campaign.status !== "approved" &&
-  campaign.status !== "scheduled"
-) {
-  return res.status(400).json({
-    message:
-      "Chỉ chiến dịch đã duyệt hoặc đến lịch mới được gửi."
-  });
-}
+    if (campaign.status !== "approved" && campaign.status !== "scheduled") {
+      return res.status(409).json({
+        error: "Chiến dịch chưa ở trạng thái đã duyệt. Hãy lưu và duyệt nội dung trước khi đặt lịch."
+      });
+    }
 
     await pool.execute(
       `
@@ -2478,10 +2558,18 @@ app.post("/api/followup/mark-sent", requireN8nKey, async (req, res) => {
 async function startServer() {
   try {
     await pool.query("SELECT 1");
+    const [columns] = await pool.query("SHOW COLUMNS FROM customers LIKE 'deleted_at'");
+    if (!columns.length) {
+      try {
+        await pool.query("ALTER TABLE customers ADD COLUMN deleted_at DATETIME NULL DEFAULT NULL");
+      } catch (error) {
+        if (error.code !== "ER_DUP_FIELDNAME") throw error;
+      }
+    }
     console.log("Kết nối MySQL thành công!");
 
     const port = Number(process.env.PORT) || 3000;
-    app.listen(port, "127.0.0.1", () => {
+    app.listen(port, process.env.LISTEN_HOST || "0.0.0.0", () => {
       console.log(`Backend: http://localhost:${port}`);
     });
   } catch (error) {

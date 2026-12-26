@@ -29,7 +29,26 @@ function renderCustomers(customers) {
       cancelButton.hidden = false;
       scrollTo({ top: 0, behavior: "smooth" });
     });
-    action.appendChild(edit); tr.appendChild(action); tbody.appendChild(tr);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn btn-danger";
+    remove.textContent = "Xóa";
+    remove.style.marginLeft = "8px";
+    remove.addEventListener("click", async () => {
+      if (!confirm(`Xóa khách hàng ${customer.full_name} (${customer.email})? Khách sẽ ngừng nhận quảng cáo. Lịch sử chiến dịch được giữ lại.`)) return;
+      remove.disabled = true;
+      const status = document.getElementById("customer-status");
+      try {
+        const result = await api(`/api/customers/${customer.id}`, { method: "DELETE" });
+        if (document.getElementById("customer-id").value === String(customer.id)) resetCustomerForm();
+        await loadCustomers();
+        setMessage(status, result.message, "success");
+      } catch (error) {
+        setMessage(status, error.message, "error");
+        remove.disabled = false;
+      }
+    });
+    action.append(edit, remove); tr.appendChild(action); tbody.appendChild(tr);
   }
   if (!customers.length) tbody.innerHTML = '<tr><td colspan="5" class="empty">Không tìm thấy khách hàng.</td></tr>';
 }
@@ -38,7 +57,8 @@ async function loadCustomers() {
   const status = document.getElementById("customer-status");
   try {
     customerCache = await api("/api/customers");
-    renderCustomers(customerCache);
+    const q = document.getElementById("customer-search").value.trim().toLowerCase();
+    renderCustomers(customerCache.filter(c => !q || c.full_name.toLowerCase().includes(q) || c.email.toLowerCase().includes(q)));
     setMessage(status, `Tổng cộng ${customerCache.length} khách hàng.`);
   } catch (error) { setMessage(status, error.message, "error"); }
 }

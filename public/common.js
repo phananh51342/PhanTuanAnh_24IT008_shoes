@@ -36,7 +36,7 @@ async function api(url, options = {}) {
     : { error: await response.text() };
 
   if (!response.ok) {
-    throw new Error(data.error || `Yêu cầu thất bại (${response.status})`);
+    throw new Error(data.error || data.message || `Yêu cầu thất bại (${response.status})`);
   }
   return data;
 }

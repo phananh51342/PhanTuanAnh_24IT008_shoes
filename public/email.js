@@ -132,7 +132,7 @@ generateAiButton.addEventListener("click", async () => {
 
     setMessage(
       aiMessage,
-      "AI đã tạo xong. Kiểm tra nội dung trước khi lưu hoặc duyệt.",
+      data.shop_url ? `AI đã tạo xong. Trang đích hiện tại: ${data.shop_url}` : "AI đã tạo xong. Kiểm tra nội dung trước khi lưu hoặc duyệt.",
       "success"
     );
 
@@ -248,6 +248,14 @@ document
       return setMessage(
         message,
         "Chọn ngày giờ gửi.",
+        "error"
+      );
+    }
+
+    if (!["approved", "scheduled"].includes(selectedCampaign.status)) {
+      return setMessage(
+        message,
+        "Hãy bấm Lưu và duyệt trước khi đặt lịch. Nếu chiến dịch đã hoàn tất, duyệt lại sẽ cho phép gửi thêm một lần.",
         "error"
       );
     }
