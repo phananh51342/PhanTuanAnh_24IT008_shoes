@@ -8,6 +8,7 @@ const mysql = require("mysql2/promise");
 
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
+const { AiServiceError, generateEmailWithOpenAI } = require("./lib/email-ai");
 // Keep product buttons as placeholders until the recipient's tracking URL is known.
 function normalizeProductLinks(html, { generated = false } = {}) {
   let hasProductLink = false;
@@ -1983,7 +1984,7 @@ app.get("/api/campaigns/:id/recipients", async (req, res) => {
 // AI TẠO NỘI DUNG EMAIL
 // ==========================
 // ==========================
-// AI TẠO EMAIL BẰNG OLLAMA
+// AI tạo email qua OpenAI khi đã cấu hình, hoặc Ollama.
 // ==========================
 app.post("/api/ai/generate-email", async (req, res) => {
   try {
@@ -1994,11 +1995,15 @@ app.post("/api/ai/generate-email", async (req, res) => {
       promotion,
       tone,
       extraRequest
-    } = req.body;
+    } = req.body || {};
 
-    if (!productName || !productName.trim()) {
+    if (typeof productName !== "string" || !productName.trim() ||
+        productName.length > 200 ||
+        [promotion, tone, extraRequest].some(value => value != null && typeof value !== "string") ||
+        (promotion || "").length > 300 || (tone || "").length > 100 ||
+        (extraRequest || "").length > 1500) {
       return res.status(400).json({
-        error: "Vui lòng nhập tên sản phẩm."
+        error: "Vui lòng kiểm tra tên sản phẩm và độ dài các trường nhập."
       });
     }
 
@@ -2089,29 +2094,34 @@ QUAN TRỌNG:
 - Không giải thích bên ngoài JSON.
 `;
 
-    const response = await fetch(
-      `${ollamaBaseUrl}/api/generate`,
-      {
+    let result;
+    if (process.env.OPENAI_API_KEY) {
+      result = await generateEmailWithOpenAI(prompt);
+    } else {
+      const hosted = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
+      let localOllama = true;
+      try {
+        const hostname = new URL(ollamaBaseUrl).hostname;
+        localOllama = ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+      } catch {
+        throw new AiServiceError(503, "OLLAMA_BASE_URL không hợp lệ.");
+      }
+      if (hosted && localOllama) {
+        throw new AiServiceError(503, "Render chưa được cấu hình dịch vụ AI. Hãy thêm OPENAI_API_KEY hoặc OLLAMA_BASE_URL truy cập được.");
+      }
+      const response = await fetch(`${ollamaBaseUrl}/api/generate`, {
         method: "POST",
         signal: AbortSignal.timeout(300000),
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: ollamaModel,
-          prompt,
-          stream: false,
-          format: "json"
-        })
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: ollamaModel, prompt, stream: false, format: "json" })
+      });
+      if (!response.ok) {
+        throw new Error(`Ollama không tạo được email (HTTP ${response.status}).`);
       }
-    );
 
-    if (!response.ok) {
-      throw new Error(`Ollama không tạo được email (HTTP ${response.status}).`);
+      const ollamaData = await response.json();
+      result = JSON.parse(ollamaData.response);
     }
-
-    const ollamaData = await response.json();
-    const result = JSON.parse(ollamaData.response);
 
     if (!result.subject || !result.html) {
       throw new Error("AI trả về nội dung không hợp lệ.");
@@ -2128,10 +2138,10 @@ QUAN TRỌNG:
     });
 
   } catch (error) {
-    console.error("Lỗi AI Ollama:", error);
+    console.error("Lỗi tạo email AI:", error instanceof AiServiceError ? error.message : error.name);
 
-    return res.status(500).json({
-      error: error.message || "Không tạo được email bằng AI."
+    return res.status(error instanceof AiServiceError ? error.status : 502).json({
+      error: error instanceof AiServiceError ? error.message : "Không tạo được email bằng AI. Kiểm tra cấu hình dịch vụ AI."
     });
   }
 });
