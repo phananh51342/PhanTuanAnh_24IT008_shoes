@@ -8,7 +8,7 @@ const mysql = require("mysql2/promise");
 
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
-const { AiServiceError, generateEmailWithOpenAI } = require("./lib/email-ai");
+const { AiServiceError, generateEmailWithOpenAI, generateEmailWithGroq } = require("./lib/email-ai");
 // Keep product buttons as placeholders until the recipient's tracking URL is known.
 function normalizeProductLinks(html, { generated = false } = {}) {
   let hasProductLink = false;
@@ -2095,7 +2095,9 @@ QUAN TRỌNG:
 `;
 
     let result;
-    if (process.env.OPENAI_API_KEY) {
+    if (process.env.GROQ_API_KEY) {
+      result = await generateEmailWithGroq(prompt);
+    } else if (process.env.OPENAI_API_KEY) {
       result = await generateEmailWithOpenAI(prompt);
     } else {
       const hosted = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
@@ -2107,7 +2109,7 @@ QUAN TRỌNG:
         throw new AiServiceError(503, "OLLAMA_BASE_URL không hợp lệ.");
       }
       if (hosted && localOllama) {
-        throw new AiServiceError(503, "Render chưa được cấu hình dịch vụ AI. Hãy thêm OPENAI_API_KEY hoặc OLLAMA_BASE_URL truy cập được.");
+        throw new AiServiceError(503, "Render chưa được cấu hình AI. Hãy thêm GROQ_API_KEY, OPENAI_API_KEY hoặc OLLAMA_BASE_URL truy cập được.");
       }
       const response = await fetch(`${ollamaBaseUrl}/api/generate`, {
         method: "POST",
