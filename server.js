@@ -1627,7 +1627,7 @@ app.post("/api/worker/next", requireN8nKey, async (req, res) => {
   AND r.send_round = c.send_round
   ORDER BY r.id
   LIMIT 1
-  FOR UPDATE SKIP LOCKED
+  ${process.env.DB_DIALECT === "tidb" ? "FOR UPDATE" : "FOR UPDATE SKIP LOCKED"}
 `);
 
     if (!rows.length) {
@@ -1654,9 +1654,15 @@ app.post("/api/worker/next", requireN8nKey, async (req, res) => {
       return res.json({ has_job: false });
     }
 
-    await connection.execute(`
-      UPDATE campaign_recipients SET status = 'sending' WHERE id = ?
+    const [claimed] = await connection.execute(`
+      UPDATE campaign_recipients SET status = 'sending'
+      WHERE id = ? AND status = 'pending'
     `, [job.id]);
+
+    if (claimed.affectedRows !== 1) {
+      await connection.rollback();
+      return res.json({ has_job: false });
+    }
 
     await connection.commit();
 
